@@ -1,0 +1,354 @@
+// Package provider implements the external-dns provider interface on top of
+// the RcodeZero DNS API.
+package provider
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"slices"
+	"sort"
+	"strings"
+
+	log "github.com/sirupsen/logrus"
+	"sigs.k8s.io/external-dns/endpoint"
+	"sigs.k8s.io/external-dns/plan"
+	extprovider "sigs.k8s.io/external-dns/provider"
+
+	"github.com/nic-at/external-dns-rcodezero-webhook/internal/rcodezero"
+)
+
+// DefaultTTL is used for records external-dns does not request a TTL for.
+const DefaultTTL = 300
+
+const recordTypeSOA = "SOA"
+
+// API is the part of the RcodeZero client the provider uses.
+type API interface {
+	ListZones(ctx context.Context) ([]rcodezero.Zone, error)
+	ListRRSets(ctx context.Context, zone string) ([]rcodezero.RRSet, error)
+	PatchRRSets(ctx context.Context, zone string, changes []rcodezero.RRSetChange) error
+}
+
+// Config holds the provider settings.
+type Config struct {
+	// DomainFilter limits the zones and record names that are managed.
+	DomainFilter *endpoint.DomainFilter
+	// DefaultTTL is applied to records without a TTL. Zero means DefaultTTL.
+	DefaultTTL int64
+	// DryRun logs changes instead of applying them.
+	DryRun bool
+}
+
+// Provider is an external-dns provider for RcodeZero.
+type Provider struct {
+	extprovider.BaseProvider
+
+	api          API
+	domainFilter *endpoint.DomainFilter
+	defaultTTL   int64
+	dryRun       bool
+}
+
+var _ extprovider.Provider = (*Provider)(nil)
+
+// New returns a provider using the given API client.
+func New(api API, cfg Config) *Provider {
+	p := &Provider{
+		api:          api,
+		domainFilter: cfg.DomainFilter,
+		defaultTTL:   cfg.DefaultTTL,
+		dryRun:       cfg.DryRun,
+	}
+	if p.domainFilter == nil {
+		p.domainFilter = endpoint.NewDomainFilter(nil)
+	}
+	if p.defaultTTL <= 0 {
+		p.defaultTTL = DefaultTTL
+	}
+	p.defaultTTL = max(p.defaultTTL, rcodezero.MinTTL)
+	return p
+}
+
+// GetDomainFilter returns the configured domain filter.
+func (p *Provider) GetDomainFilter() endpoint.DomainFilterInterface {
+	return p.domainFilter
+}
+
+// Records returns the records of all managed zones.
+func (p *Provider) Records(ctx context.Context) ([]*endpoint.Endpoint, error) {
+	zones, err := p.managedZones(ctx)
+	if err != nil {
+		return nil, err
+	}
+	var endpoints []*endpoint.Endpoint
+	for _, zone := range zones {
+		rrsets, err := p.api.ListRRSets(ctx, zone)
+		if err != nil {
+			return nil, wrap(fmt.Errorf("list records of zone %s: %w", zone, err))
+		}
+		for _, rrset := range rrsets {
+			if ep := p.toEndpoint(zone, rrset); ep != nil {
+				endpoints = append(endpoints, ep)
+			}
+		}
+	}
+	log.Debugf("found %d records in %d zones", len(endpoints), len(zones))
+	return endpoints, nil
+}
+
+// toEndpoint converts an RRset of zone, returning nil for sets that are not managed.
+func (p *Provider) toEndpoint(zone string, rrset rcodezero.RRSet) *endpoint.Endpoint {
+	recordType := strings.ToUpper(rrset.Type)
+	name := normalizeName(rrset.Name)
+	if recordType == recordTypeSOA || !p.domainFilter.Match(name) {
+		return nil
+	}
+	// The NS records of the zone itself belong to RcodeZero. Reporting them
+	// would also keep external-dns from creating a CNAME (ALIAS) on the
+	// apex, because it sees the name as taken by records it does not own.
+	if recordType == endpoint.RecordTypeNS && name == zone {
+		return nil
+	}
+	// RcodeZero only allows ALIAS on the zone apex, where it stands in for a
+	// CNAME, which is not allowed there.
+	if recordType == recordTypeALIAS {
+		if name != zone {
+			return nil
+		}
+		recordType = endpoint.RecordTypeCNAME
+	}
+	var targets []string
+	for _, r := range rrset.Records {
+		if r.Disabled {
+			continue
+		}
+		if t := canonicalTarget(recordType, r.Content); !slices.Contains(targets, t) {
+			targets = append(targets, t)
+		}
+	}
+	if len(targets) == 0 {
+		return nil
+	}
+	return endpoint.NewEndpointWithTTL(name, recordType, endpoint.TTL(rrset.TTL), targets...)
+}
+
+// AdjustEndpoints rewrites the desired endpoints into the form Records()
+// reports them in, so that external-dns only plans real changes.
+func (p *Provider) AdjustEndpoints(endpoints []*endpoint.Endpoint) ([]*endpoint.Endpoint, error) {
+	for _, ep := range endpoints {
+		ep.DNSName = normalizeName(ep.DNSName)
+
+		targets := make(endpoint.Targets, 0, len(ep.Targets))
+		for _, t := range ep.Targets {
+			if t = canonicalTarget(ep.RecordType, t); !slices.Contains(targets, t) {
+				targets = append(targets, t)
+			}
+		}
+		ep.Targets = targets
+
+		if ep.RecordTTL.IsConfigured() && int64(ep.RecordTTL) < rcodezero.MinTTL {
+			ep.RecordTTL = endpoint.TTL(rcodezero.MinTTL)
+		}
+
+		// RcodeZero has no provider specific properties. The "alias"
+		// annotation has no effect either: a CNAME becomes an ALIAS exactly
+		// when it is on the zone apex.
+		ep.ProviderSpecific = nil
+	}
+	return endpoints, nil
+}
+
+type rrsetKey struct {
+	name       string // fully qualified, with trailing dot
+	recordType string
+}
+
+type zoneChanges struct {
+	deletes map[rrsetKey]struct{}
+	updates map[rrsetKey]*rcodezero.RRSetChange
+}
+
+// ApplyChanges applies the planned changes.
+func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) error {
+	if changes == nil || !changes.HasChanges() {
+		return nil
+	}
+	zones, err := p.managedZones(ctx)
+	if err != nil {
+		return err
+	}
+
+	perZone := map[string]*zoneChanges{}
+	forZone := func(ep *endpoint.Endpoint) (*zoneChanges, rrsetKey, bool) {
+		name := normalizeName(ep.DNSName)
+		zone, ok := findZone(zones, name)
+		if !ok || !p.domainFilter.Match(name) {
+			log.Warnf("skipping %s %s: no managed zone for this name", ep.RecordType, ep.DNSName)
+			return nil, rrsetKey{}, false
+		}
+		recordType := strings.ToUpper(ep.RecordType)
+		// The SOA and NS records of the zone itself belong to RcodeZero.
+		// Changing them would break the delegation of the zone; the API
+		// also rejects some of these changes and with them the whole batch.
+		if recordType == recordTypeSOA || (recordType == endpoint.RecordTypeNS && name == zone) {
+			log.Warnf("skipping %s %s: the SOA and NS records of a zone are maintained by RcodeZero", ep.RecordType, ep.DNSName)
+			return nil, rrsetKey{}, false
+		}
+		zc := perZone[zone]
+		if zc == nil {
+			zc = &zoneChanges{deletes: map[rrsetKey]struct{}{}, updates: map[rrsetKey]*rcodezero.RRSetChange{}}
+			perZone[zone] = zc
+		}
+		if recordType == endpoint.RecordTypeCNAME && name == zone {
+			recordType = recordTypeALIAS
+		}
+		return zc, rrsetKey{name: name + ".", recordType: recordType}, true
+	}
+
+	// An update replaces the RRset of its name and type, so only real
+	// deletions remove RRsets.
+	for _, ep := range changes.Delete {
+		if zc, key, ok := forZone(ep); ok {
+			zc.deletes[key] = struct{}{}
+		}
+	}
+	for _, ep := range slices.Concat(changes.Create, changes.UpdateNew) {
+		zc, key, ok := forZone(ep)
+		if !ok {
+			continue
+		}
+		if len(ep.Targets) == 0 {
+			log.Warnf("skipping %s %s: no targets", ep.RecordType, ep.DNSName)
+			continue
+		}
+		delete(zc.deletes, key)
+		change := zc.updates[key]
+		if change == nil {
+			change = &rcodezero.RRSetChange{Name: key.name, Type: key.recordType, ChangeType: rcodezero.ChangeTypeUpdate}
+			zc.updates[key] = change
+		}
+		change.TTL = p.ttl(ep)
+		for _, t := range ep.Targets {
+			content := apiContent(key.recordType, t)
+			if !slices.ContainsFunc(change.Records, func(r rcodezero.Record) bool { return r.Content == content }) {
+				change.Records = append(change.Records, rcodezero.Record{Content: content})
+			}
+		}
+	}
+
+	var errs []error
+	for _, zone := range sortedKeys(perZone) {
+		if err := p.applyZone(ctx, zone, perZone[zone]); err != nil {
+			errs = append(errs, err)
+		}
+	}
+	return errors.Join(errs...)
+}
+
+func (p *Provider) applyZone(ctx context.Context, zone string, zc *zoneChanges) error {
+	// The API rejects the whole request if an RRset to delete does not exist,
+	// so only RRsets that are really there are deleted.
+	existing := map[rrsetKey]struct{}{}
+	if len(zc.deletes) > 0 {
+		rrsets, err := p.api.ListRRSets(ctx, zone)
+		if err != nil {
+			return wrap(fmt.Errorf("list records of zone %s: %w", zone, err))
+		}
+		for _, rrset := range rrsets {
+			existing[rrsetKey{name: fqdn(rrset.Name), recordType: strings.ToUpper(rrset.Type)}] = struct{}{}
+		}
+	}
+
+	// Deletions go first: the API checks the changes in order, and a CNAME
+	// can only be added once the other records of its name are gone.
+	var batch []rcodezero.RRSetChange
+	for _, key := range sortedKeys(zc.deletes) {
+		if _, ok := existing[key]; ok {
+			batch = append(batch, rcodezero.RRSetChange{Name: key.name, Type: key.recordType, ChangeType: rcodezero.ChangeTypeDelete})
+		}
+	}
+	for _, key := range sortedKeys(zc.updates) {
+		batch = append(batch, *zc.updates[key])
+	}
+	if len(batch) == 0 {
+		return nil
+	}
+
+	for _, c := range batch {
+		log.WithFields(log.Fields{
+			"zone": zone, "name": c.Name, "type": c.Type, "ttl": c.TTL, "change": c.ChangeType,
+			"records": len(c.Records), "dryRun": p.dryRun,
+		}).Info("applying change")
+	}
+	if p.dryRun {
+		return nil
+	}
+	if err := p.api.PatchRRSets(ctx, zone, batch); err != nil {
+		return wrap(fmt.Errorf("update zone %s: %w", zone, err))
+	}
+	return nil
+}
+
+func (p *Provider) ttl(ep *endpoint.Endpoint) int64 {
+	if !ep.RecordTTL.IsConfigured() {
+		return p.defaultTTL
+	}
+	return max(int64(ep.RecordTTL), rcodezero.MinTTL)
+}
+
+// managedZones returns the zones the provider may write to, longest name first.
+func (p *Provider) managedZones(ctx context.Context) ([]string, error) {
+	all, err := p.api.ListZones(ctx)
+	if err != nil {
+		return nil, wrap(fmt.Errorf("list zones: %w", err))
+	}
+	zones := []string{}
+	for _, z := range all {
+		name := normalizeName(z.Domain)
+		switch {
+		case !strings.EqualFold(z.Type, rcodezero.ZoneTypeMaster):
+			log.Debugf("ignoring zone %s: type %s is not writable", name, z.Type)
+		case !p.domainFilter.Match(name) && !p.domainFilter.MatchParent(name):
+			log.Debugf("ignoring zone %s: excluded by the domain filter", name)
+		default:
+			zones = append(zones, name)
+		}
+	}
+	sort.Slice(zones, func(i, j int) bool {
+		if len(zones[i]) != len(zones[j]) {
+			return len(zones[i]) > len(zones[j])
+		}
+		return zones[i] < zones[j]
+	})
+	return zones, nil
+}
+
+// findZone returns the longest zone that contains name. zones must be sorted
+// longest first.
+func findZone(zones []string, name string) (string, bool) {
+	for _, zone := range zones {
+		if name == zone || strings.HasSuffix(name, "."+zone) {
+			return zone, true
+		}
+	}
+	return "", false
+}
+
+// wrap marks errors that can go away on their own as soft, so that
+// external-dns retries instead of exiting.
+func wrap(err error) error {
+	if rcodezero.IsTemporary(err) {
+		return extprovider.NewSoftError(err)
+	}
+	return err
+}
+
+func sortedKeys[K rrsetKey | string, V any](m map[K]V) []K {
+	keys := make([]K, 0, len(m))
+	for k := range m {
+		keys = append(keys, k)
+	}
+	sort.Slice(keys, func(i, j int) bool { return fmt.Sprint(keys[i]) < fmt.Sprint(keys[j]) })
+	return keys
+}

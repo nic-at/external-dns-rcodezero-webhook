@@ -1,0 +1,69 @@
+# syntax=docker/sandbox-kit:3
+schemaVersion: "3"
+kind: mixin
+displayName: kind + kubectl + Helm
+description: Install kind 0.33.0, kubectl 1.37.3 and Helm 4.3.2, and allow the registries a kind cluster pulls from.
+
+capabilities:
+  - type: com.docker.sandbox/network-policy@1
+    config:
+      runtime:
+        allow:
+          # tool downloads
+          - github.com
+          - release-assets.githubusercontent.com
+          - dl.k8s.io
+          - cdn.dl.k8s.io
+          - get.helm.sh
+          # Docker Hub (kindest/node)
+          - docker.io
+          - registry-1.docker.io
+          - auth.docker.io
+          - production.cloudflare.docker.com
+          # registry.k8s.io (external-dns image) and its Artifact Registry backends
+          - registry.k8s.io
+          - cdn.registry.k8s.io
+          - "*.pkg.dev"
+          # ghcr.io
+          - ghcr.io
+          - pkg-containers.githubusercontent.com
+          # external-dns Helm chart
+          - kubernetes-sigs.github.io
+  - type: com.docker.sandbox/lifecycle@1
+    config:
+      install:
+        - description: Install kind, kubectl and Helm with SHA256 verification
+          user: "0"
+          command: |
+            set -eu
+            case "$(uname -m)" in
+              x86_64)
+                arch=amd64
+                kind_sha256=aee6151561422756b764a4ae28e7f44cda5af5a9eead3cc9985112b1de8d8e0d
+                kubectl_sha256=9a1b55af2795b25dd288dbef62387db9b5530087ab918d28c6ad067f2e3cb07c
+                helm_sha256=d1c0278d46beab79582d7e50f5b3dc206944ba8e577cde618513fd07daa53983
+                ;;
+              aarch64|arm64)
+                arch=arm64
+                kind_sha256=20022bee6cfcd5086cb7234d218e3454e6090022f2a8f55d1fa7fcf42c3867a2
+                kubectl_sha256=da160b41491cc5c5e575d78bb665810fb900f70fad666d834094b24ec56d304f
+                helm_sha256=df31cb61680ef728f82c770e5280dd565617bee6b039d37e85c677288be4bbb0
+                ;;
+              *) echo "Unsupported architecture" >&2; exit 1 ;;
+            esac
+            setup_dir=$(mktemp -d)
+            trap 'rm -rf "$setup_dir"' EXIT
+            curl -fsSL "https://github.com/kubernetes-sigs/kind/releases/download/v0.33.0/kind-linux-${arch}" -o "$setup_dir/kind"
+            curl -fsSL "https://dl.k8s.io/release/v1.37.3/bin/linux/${arch}/kubectl" -o "$setup_dir/kubectl"
+            curl -fsSL "https://get.helm.sh/helm-v4.3.2-linux-${arch}.tar.gz" -o "$setup_dir/helm.tar.gz"
+            printf '%s  %s\n' \
+              "$kind_sha256" "$setup_dir/kind" \
+              "$kubectl_sha256" "$setup_dir/kubectl" \
+              "$helm_sha256" "$setup_dir/helm.tar.gz" | sha256sum --check
+            tar -xzf "$setup_dir/helm.tar.gz" -C "$setup_dir" "linux-${arch}/helm"
+            install -m 0755 "$setup_dir/kind" /usr/local/bin/kind
+            install -m 0755 "$setup_dir/kubectl" /usr/local/bin/kubectl
+            install -m 0755 "$setup_dir/linux-${arch}/helm" /usr/local/bin/helm
+            kind version
+            kubectl version --client
+            helm version --short

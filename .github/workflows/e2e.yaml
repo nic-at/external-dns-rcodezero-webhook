@@ -1,0 +1,62 @@
+name: e2e
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: e2e-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  kind:
+    # The e2e tests need the token of the RcodeZero test system, which pull
+    # requests from forks do not get.
+    if: github.event.pull_request.head.repo.fork != true
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      # Installs kind and kubectl only; the cluster itself comes from
+      # scripts/kind/up.sh so CI and the sbx sandbox use the same setup.
+      # Keep the versions in sync with .sbx/kind/spec.yaml.
+      - uses: helm/kind-action@v1
+        with:
+          install_only: true
+          version: v0.33.0
+          kubectl_version: v1.37.3
+
+      - uses: azure/setup-helm@v5
+        with:
+          version: v4.3.2
+
+      # Creates the cluster, deploys external-dns with the webhook built from
+      # this commit and runs test/e2e against my-test.rcodezero.at.
+      - name: Run e2e tests
+        env:
+          RCODEZERO_API_TOKEN: ${{ secrets.RCODEZERO_API_TOKEN }}
+        run: make e2e
+
+      - name: Dump cluster state
+        if: failure()
+        run: kind export logs --name rcodezero "$RUNNER_TEMP/kind-logs"
+
+      - uses: actions/upload-artifact@v7
+        if: failure()
+        with:
+          name: kind-logs
+          path: ${{ runner.temp }}/kind-logs
+
+      - name: Delete kind cluster
+        if: always()
+        run: make kind-down

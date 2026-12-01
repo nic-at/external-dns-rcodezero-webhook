@@ -1,0 +1,45 @@
+schemaVersion: "1"
+
+name: external-dns-rcodezero-webhook
+
+kits:
+  - ./.sbx/go127
+  - ./.sbx/kind
+
+lifecycle:
+  postCreate:
+    # claude artifacts
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "*.anthropic.com"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "claudemcpcontent.com"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "*.claudemcpcontent.com"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "claudeusercontent.com"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "*.claudeusercontent.com"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "*.frame.claudeusercontent.com"
+    # project specific
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "*.golang.org"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "golang.org"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "*.pypi.org"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "pypi.org"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "files.pythonhosted.org"
+    # external-dns sources, Go tooling releases
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "github.com"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "raw.githubusercontent.com"
+    # RcodeZero API and its OpenAPI docs
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "rcodezero.at"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "my-test.rcodezero.at"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "sectest1-tst.rcode0.net:53"
+    - command: sbx policy allow network --sandbox "$SBX_SANDBOX_NAME" "sectest2-tst.rcode0.net:53"
+
+ports:
+  - sandbox: 12200
+    host: 12200
+  - sandbox: 12201
+    host: 12201
+  - sandbox: 12202
+    host: 12202
+  - sandbox: 12203
+    host: 12203
+  - sandbox: 12204
+    host: 12204
+  - sandbox: 12205
+    host: 12205

@@ -1,0 +1,51 @@
+# Values for the official external-dns Helm chart
+# (https://kubernetes-sigs.github.io/external-dns/) that run the RcodeZero
+# webhook as a sidecar of external-dns.
+#
+#   kubectl create namespace external-dns
+#   kubectl -n external-dns create secret generic rcodezero --from-literal=api-token=<token>
+#   helm upgrade --install external-dns external-dns \
+#     --repo https://kubernetes-sigs.github.io/external-dns/ \
+#     --namespace external-dns --values values.yaml
+
+provider:
+  name: webhook
+  webhook:
+    image:
+      repository: ghcr.io/nic-at/external-dns-rcodezero-webhook
+      tag: v0.1.0
+    env:
+      - name: RCODEZERO_API_TOKEN
+        valueFrom:
+          secretKeyRef:
+            name: rcodezero
+            key: api-token
+      # Limit the webhook to these zones (comma separated). external-dns takes
+      # the filter over from the webhook, `domainFilters` of the chart is not needed.
+      # - name: DOMAIN_FILTER
+      #   value: example.com
+    resources:
+      requests:
+        cpu: 10m
+        memory: 32Mi
+      limits:
+        memory: 64Mi
+    # The chart probes /healthz on port 8080 (http-webhook), where the webhook
+    # also serves /metrics. The webhook API itself only listens on localhost:8888.
+
+# The chart has no default policy. `upsert-only` never deletes records.
+policy: sync
+
+# Identifies the records of this external-dns: it only updates and deletes
+# records whose ownership record carries this ID. "default" is what
+# external-dns uses when the chart leaves it unset. Give every external-dns
+# that writes to the same RcodeZero account an ID of its own, for example the
+# name of its cluster, or they take over and delete each other's records.
+# Changing the ID later orphans the records created under the old one.
+txtOwnerId: default
+
+# Where external-dns keeps its ownership records: a._extdns.www.example.com
+# for www.example.com (A). With the default naming of external-dns the
+# ownership record of a record on the zone apex lies outside the zone and is
+# not stored, so external-dns never updates or deletes that record again.
+txtPrefix: "%{record_type}._extdns."

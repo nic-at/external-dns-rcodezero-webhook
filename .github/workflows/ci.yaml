@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  push:
+    branches: [master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@v7
+
+      - uses: actions/setup-go@v7
+        with:
+          go-version-file: go.mod
+
+      - name: Lint
+        run: make lint
+
+      - name: Build
+        run: make build
+
+      # The tests talk to the RcodeZero test system (my-test.rcodezero.at).
+      # Pull requests from forks have no access to the token; there the tests
+      # that need it are skipped.
+      - name: Check test credentials
+        if: github.event.pull_request.head.repo.fork != true
+        env:
+          RCODEZERO_API_TOKEN: ${{ secrets.RCODEZERO_API_TOKEN }}
+        run: |
+          if [ -z "$RCODEZERO_API_TOKEN" ]; then
+            echo "::error::Set the secret RCODEZERO_API_TOKEN in the repository settings."
+            exit 1
+          fi
+
+      - name: Test
+        env:
+          RCODEZERO_API_TOKEN: ${{ secrets.RCODEZERO_API_TOKEN }}
+        run: make test
