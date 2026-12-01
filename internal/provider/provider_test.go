@@ -114,7 +114,14 @@ func (e *env) rrsets() map[string]rcodezero.RRSet {
 func contents(rrset rcodezero.RRSet) string {
 	var c []string
 	for _, r := range rrset.Records {
-		c = append(c, r.Content)
+		// The disabled flag is part of the result: a comparison of two
+		// states then also fails if a record was only enabled or disabled
+		// and its content stayed the same.
+		if r.Disabled {
+			c = append(c, r.Content+" (disabled)")
+		} else {
+			c = append(c, r.Content)
+		}
 	}
 	sort.Strings(c) // the API does not keep the order
 	return strings.Join(c, " | ")

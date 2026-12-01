@@ -23,6 +23,12 @@ const DefaultTTL = 300
 
 const recordTypeSOA = "SOA"
 
+// PropertyDisabled is the provider specific property of record sets that have
+// disabled records. Its value lists their targets. Desired endpoints never
+// have it, so external-dns updates the record sets it owns, which enables or
+// removes those records, and leaves the ones of others alone.
+const PropertyDisabled = "rcodezero/disabled"
+
 // API is the part of the RcodeZero client the provider uses.
 type API interface {
 	ListZones(ctx context.Context) ([]rcodezero.Zone, error)
@@ -118,19 +124,28 @@ func (p *Provider) toEndpoint(zone string, rrset rcodezero.RRSet) *endpoint.Endp
 		}
 		recordType = endpoint.RecordTypeCNAME
 	}
-	var targets []string
+	// Disabled records are reported as well: a record set that is hidden
+	// from external-dns could be overwritten although it is not owned.
+	var targets, disabled []string
 	for _, r := range rrset.Records {
-		if r.Disabled {
+		t := canonicalTarget(recordType, r.Content)
+		if slices.Contains(targets, t) {
 			continue
 		}
-		if t := canonicalTarget(recordType, r.Content); !slices.Contains(targets, t) {
-			targets = append(targets, t)
+		targets = append(targets, t)
+		if r.Disabled {
+			disabled = append(disabled, t)
 		}
 	}
 	if len(targets) == 0 {
 		return nil
 	}
-	return endpoint.NewEndpointWithTTL(name, recordType, endpoint.TTL(rrset.TTL), targets...)
+	ep := endpoint.NewEndpointWithTTL(name, recordType, endpoint.TTL(rrset.TTL), targets...)
+	if ep != nil && len(disabled) > 0 {
+		sort.Strings(disabled)
+		ep.WithProviderSpecific(PropertyDisabled, strings.Join(disabled, ","))
+	}
+	return ep
 }
 
 // AdjustEndpoints rewrites the desired endpoints into the form Records()
@@ -213,26 +228,38 @@ func (p *Provider) ApplyChanges(ctx context.Context, changes *plan.Changes) erro
 			zc.deletes[key] = struct{}{}
 		}
 	}
-	for _, ep := range slices.Concat(changes.Create, changes.UpdateNew) {
-		zc, key, ok := forZone(ep)
-		if !ok {
-			continue
-		}
-		if len(ep.Targets) == 0 {
-			log.Warnf("skipping %s %s: no targets", ep.RecordType, ep.DNSName)
-			continue
-		}
-		delete(zc.deletes, key)
-		change := zc.updates[key]
-		if change == nil {
-			change = &rcodezero.RRSetChange{Name: key.name, Type: key.recordType, ChangeType: rcodezero.ChangeTypeUpdate}
-			zc.updates[key] = change
-		}
-		change.TTL = p.ttl(ep)
-		for _, t := range ep.Targets {
-			content := apiContent(key.recordType, t)
-			if !slices.ContainsFunc(change.Records, func(r rcodezero.Record) bool { return r.Content == content }) {
-				change.Records = append(change.Records, rcodezero.Record{Content: content})
+	// Creations are sent as "add", which the API rejects if the record set
+	// exists. Someone may have created it after external-dns read the
+	// records; "update" would overwrite it. The rejection fails the request,
+	// and the next run of external-dns sees the record set and leaves it be.
+	for _, set := range []struct {
+		endpoints  []*endpoint.Endpoint
+		changeType string
+	}{
+		{changes.Create, rcodezero.ChangeTypeAdd},
+		{changes.UpdateNew, rcodezero.ChangeTypeUpdate},
+	} {
+		for _, ep := range set.endpoints {
+			zc, key, ok := forZone(ep)
+			if !ok {
+				continue
+			}
+			if len(ep.Targets) == 0 {
+				log.Warnf("skipping %s %s: no targets", ep.RecordType, ep.DNSName)
+				continue
+			}
+			delete(zc.deletes, key)
+			change := zc.updates[key]
+			if change == nil {
+				change = &rcodezero.RRSetChange{Name: key.name, Type: key.recordType, ChangeType: set.changeType}
+				zc.updates[key] = change
+			}
+			change.TTL = p.ttl(ep)
+			for _, t := range ep.Targets {
+				content := apiContent(key.recordType, t)
+				if !slices.ContainsFunc(change.Records, func(r rcodezero.Record) bool { return r.Content == content }) {
+					change.Records = append(change.Records, rcodezero.Record{Content: content})
+				}
 			}
 		}
 	}

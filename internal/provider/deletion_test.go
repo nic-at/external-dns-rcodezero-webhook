@@ -116,14 +116,7 @@ func TestSyncKeepsRecordsItDoesNotOwn(t *testing.T) {
 	p := e.provider(provider.Config{
 		DomainFilter: endpoint.NewDomainFilterWithExclusions([]string{e.zone}, []string{excluded}),
 	})
-	r, err := txt.New(&externaldns.Config{
-		TXTOwnerID:            ownerID,
-		TXTPrefix:             "%{record_type}._extdns.",
-		ManagedDNSRecordTypes: allTypes,
-	}, p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := e.txtRegistry(p)
 
 	e.put(e.zone,
 		// Made by hand: no ownership record.
@@ -350,14 +343,7 @@ func TestZoneSOAAndNSCannotBeChanged(t *testing.T) {
 func TestSyncCannotTakeOverZoneNS(t *testing.T) {
 	e := setup(t)
 	p := e.provider(provider.Config{})
-	r, err := txt.New(&externaldns.Config{
-		TXTOwnerID:            ownerID,
-		TXTPrefix:             "%{record_type}._extdns.",
-		ManagedDNSRecordTypes: allTypes,
-	}, p)
-	if err != nil {
-		t.Fatal(err)
-	}
+	r := e.txtRegistry(p)
 	soaBefore, nsBefore := e.apex()
 
 	desired := []*endpoint.Endpoint{
@@ -376,5 +362,145 @@ func TestSyncCannotTakeOverZoneNS(t *testing.T) {
 	}
 	if got := e.state(e.zone)["www/A"]; got != "300 192.0.2.1" {
 		t.Errorf("www/A is %q, want it created", got)
+	}
+}
+
+func disabled(content string) rcodezero.Record {
+	return rcodezero.Record{Content: content, Disabled: true}
+}
+func enabled(content string) rcodezero.Record { return rcodezero.Record{Content: content} }
+
+func rrsetOf(name, recordType string, records ...rcodezero.Record) rcodezero.RRSet {
+	return rcodezero.RRSet{Name: name, Type: recordType, TTL: 300, Records: records}
+}
+
+func (e *env) txtRegistry(p *provider.Provider) registry.Registry {
+	e.t.Helper()
+	r, err := txt.New(&externaldns.Config{
+		TXTOwnerID:            ownerID,
+		TXTPrefix:             "%{record_type}._extdns.",
+		ManagedDNSRecordTypes: allTypes,
+	}, p)
+	if err != nil {
+		e.t.Fatal(err)
+	}
+	return r
+}
+
+// TestCreateDoesNotOverwriteRecordsAddedMeanwhile covers a record set that
+// someone creates after external-dns read the records and before it applies
+// its changes: the creation must fail instead of overwriting it, and the next
+// run must leave it alone and apply the rest.
+func TestCreateDoesNotOverwriteRecordsAddedMeanwhile(t *testing.T) {
+	e := setup(t)
+	p := e.provider(provider.Config{})
+	r := e.txtRegistry(p)
+	desired := []*endpoint.Endpoint{
+		endpoint.NewEndpointWithTTL(e.name("www"), "A", 300, "192.0.2.1"),
+		endpoint.NewEndpointWithTTL(e.name("app"), "A", 300, "192.0.2.2"),
+	}
+
+	current, err := r.Records(e.ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	adjusted, err := r.AdjustEndpoints(desired)
+	if err != nil {
+		t.Fatal(err)
+	}
+	changes := (&plan.Plan{
+		Current: current, Desired: adjusted, Policies: []plan.Policy{&plan.SyncPolicy{}},
+		DomainFilter: endpoint.MatchAllDomainFilters{r.GetDomainFilter()}, ManagedRecords: allTypes, OwnerID: ownerID,
+	}).Calculate().Changes
+	if len(changes.Create) != 2 {
+		t.Fatalf("want 2 creations, got:%s", describe(changes))
+	}
+
+	// Someone is faster.
+	e.put(e.zone, rrset("www", "A", "192.0.2.100"))
+	foreign := e.state(e.zone)
+
+	if err := r.ApplyChanges(e.ctx, changes); err == nil {
+		t.Errorf("ApplyChanges overwrote or ignored the record set created meanwhile without an error")
+	}
+	expectUnchanged(t, "after the failed creation", foreign, e.state(e.zone))
+
+	// The next run sees the record set and creates only the other one.
+	e.registrySync(r, desired)
+	now := e.state(e.zone)
+	expectUnchanged(t, "after the next run", foreign, now)
+	if now["app/A"] != "300 192.0.2.2" {
+		t.Errorf("app/A is %q, want it created", now["app/A"])
+	}
+}
+
+// TestDisabledRecordsOfOthersAreLeftAlone checks that record sets of others
+// with disabled records are neither overwritten nor joined by records of
+// external-dns, also when all their records are disabled.
+func TestDisabledRecordsOfOthersAreLeftAlone(t *testing.T) {
+	e := setup(t)
+	p := e.provider(provider.Config{})
+	r := e.txtRegistry(p)
+
+	e.put(e.zone,
+		rrsetOf("off", "A", disabled("192.0.2.100"), disabled("192.0.2.101")),
+		rrsetOf("half", "A", enabled("192.0.2.102"), disabled("192.0.2.103")),
+	)
+	foreign := e.state(e.zone)
+	if !strings.Contains(foreign["off/A"], "(disabled)") {
+		t.Fatalf("the API did not store the records as disabled: %v", foreign)
+	}
+
+	desired := []*endpoint.Endpoint{
+		endpoint.NewEndpointWithTTL(e.name("off"), "A", 300, "192.0.2.1"),
+		endpoint.NewEndpointWithTTL(e.name("off"), "AAAA", 300, "2001:db8::1"),
+		endpoint.NewEndpointWithTTL(e.name("half"), "A", 300, "192.0.2.102", "192.0.2.103"),
+		endpoint.NewEndpointWithTTL(e.name("www"), "A", 300, "192.0.2.3"),
+	}
+	for i := range 2 {
+		e.registrySync(r, desired)
+		now := e.state(e.zone)
+		expectUnchanged(t, fmt.Sprintf("sync %d", i+1), foreign, now)
+		if _, ok := now["off/AAAA"]; ok {
+			t.Errorf("sync %d: off/AAAA was added next to records of others", i+1)
+		}
+		if now["www/A"] != "300 192.0.2.3" {
+			t.Errorf("sync %d: www/A is %q, want it created", i+1, now["www/A"])
+		}
+	}
+}
+
+// TestDisabledRecordsOfExternalDNSConverge checks that records someone
+// disables in record sets external-dns owns are enabled again if they are
+// wanted and removed if not, in one run and without updating forever.
+func TestDisabledRecordsOfExternalDNSConverge(t *testing.T) {
+	e := setup(t)
+	p := e.provider(provider.Config{})
+	r := e.txtRegistry(p)
+	desired := []*endpoint.Endpoint{
+		endpoint.NewEndpointWithTTL(e.name("www"), "A", 300, "192.0.2.1", "192.0.2.2"),
+		endpoint.NewEndpointWithTTL(e.name("app"), "A", 300, "192.0.2.3"),
+	}
+	e.registrySync(r, desired)
+
+	e.put(e.zone,
+		rrsetOf("www", "A", enabled("192.0.2.1"), disabled("192.0.2.2"), disabled("192.0.2.9")),
+		rrsetOf("app", "A", disabled("192.0.2.3")),
+	)
+	fixed := e.registrySync(r, desired)
+	if len(fixed.UpdateNew) != 2 || len(fixed.Create)+len(fixed.Delete) != 0 {
+		t.Errorf("want 2 updates, got:%s", describe(fixed))
+	}
+	now := e.state(e.zone)
+	for key, want := range map[string]string{
+		"www/A": "300 192.0.2.1 | 192.0.2.2",
+		"app/A": "300 192.0.2.3",
+	} {
+		if now[key] != want {
+			t.Errorf("%s is %q, want %q", key, now[key], want)
+		}
+	}
+	if again := e.registrySync(r, desired); again.HasChanges() {
+		t.Errorf("sync after the fix is not a no-op:%s", describe(again))
 	}
 }

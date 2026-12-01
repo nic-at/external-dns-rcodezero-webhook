@@ -119,6 +119,17 @@ external-dns uses when it is not set. If several external-dns instances write
 to the same RcodeZero account, give each one an ID of its own, for example the
 name of its cluster. Otherwise they take over and delete each other's records.
 
+**Records created by hand.** Every run of external-dns reads the current
+records from RcodeZero; neither the webhook nor external-dns caches them. A
+record created by hand is therefore never taken over: external-dns skips names
+that have records it does not own. If someone creates a record set between
+external-dns reading the records and applying its changes, RcodeZero rejects
+the creation together with the other changes of that run (the webhook logs
+`Failed to apply changes`), and the next run applies them without that
+record set. Leave `--provider-cache-time` and `--txt-cache-interval` of external-dns
+unset (the default): with a cache external-dns works with records up to that
+old, and the window grows accordingly.
+
 **Several clusters on one zone.** If several external-dns instances write to
 the same zone, see the external-dns guide on
 [multi-cluster shared DNS records](https://kubernetes-sigs.github.io/external-dns/latest/docs/advanced/multi-cluster-shared-records/).
@@ -154,6 +165,10 @@ chart does not have to repeat it.
   bytes are split into several strings, non-ASCII bytes are escaped.
 - Host names in `CNAME`, `MX`, `NS`, `SRV` and similar records are stored
   fully qualified and in lower case.
+- Disabled records are reported to external-dns with the provider specific
+  property `rcodezero/disabled`. In record sets of others they are left alone.
+  In record sets external-dns owns, the next run enables them again if they
+  are wanted and removes them if not.
 
 ## Metrics
 
