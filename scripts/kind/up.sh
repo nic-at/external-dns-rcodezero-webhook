@@ -4,7 +4,9 @@
 set -euo pipefail
 
 cluster=${KIND_CLUSTER_NAME:-rcodezero}
-config="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)/cluster.yaml"
+dir=$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)
+config="$dir/cluster.yaml"
+. "$dir/../sbx.sh"
 
 if kind get clusters 2>/dev/null | grep -qx "$cluster"; then
   echo "kind cluster '$cluster' already exists"
@@ -24,10 +26,10 @@ YAML
   kind create cluster --name "$cluster" --config "$config" --wait 120s
 fi
 
-# Inside sbx all egress goes through a TLS-intercepting proxy. kind forwards the
-# proxy env vars to its nodes on its own, but containerd in the node also has to
-# trust the proxy CA, otherwise every image pull fails with an x509 error.
-if [[ -n "${PROXY_CA_CERT_B64:-}" ]]; then
+# Docker sandbox only: kind forwards the proxy env vars to its nodes on its
+# own, but containerd in the node also has to trust the proxy CA, otherwise
+# every image pull fails with an x509 error.
+if in_sbx; then
   for node in $(kind get nodes --name "$cluster"); do
     echo "installing sandbox proxy CA in $node"
     printf '%s' "$PROXY_CA_CERT_B64" | base64 -d |

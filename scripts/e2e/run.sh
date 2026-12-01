@@ -16,6 +16,7 @@ set -euo pipefail
 
 root=$(cd "$(dirname "${BASH_SOURCE[0]}")/../.." && pwd)
 cd "$root"
+. scripts/sbx.sh
 if [[ -f .env ]]; then
   set -a; . ./.env; set +a
 fi
@@ -55,9 +56,9 @@ k -n "$namespace" create secret generic rcodezero \
 overrides=$(mktemp)
 trap 'rm -f "$overrides"' EXIT
 
-# Inside a Docker sandbox (sbx) the webhook only reaches the API through the
-# TLS-intercepting proxy, so it needs the proxy address and has to trust its CA.
-if [[ -n "${PROXY_CA_CERT_B64:-}" ]]; then
+# Docker sandbox only: the webhook reaches the API through the proxy of the
+# sandbox, so it needs the proxy address and has to trust its CA.
+if in_sbx; then
   ca=$(mktemp)
   printf '%s' "$PROXY_CA_CERT_B64" | base64 -d >"$ca"
   k -n "$namespace" create configmap sbx-proxy-ca --from-file=ca.crt="$ca" --dry-run=client -o yaml | k apply -f -
@@ -87,7 +88,7 @@ provider:
       - name: LOG_LEVEL
         value: debug
 YAML
-  if [[ -n "${PROXY_CA_CERT_B64:-}" ]]; then
+  if in_sbx; then
     cat >>"$overrides" <<YAML
       - name: HTTPS_PROXY
         value: ${HTTPS_PROXY:-${https_proxy:-}}
