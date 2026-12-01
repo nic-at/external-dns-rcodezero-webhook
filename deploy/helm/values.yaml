@@ -49,3 +49,14 @@ txtOwnerId: default
 # ownership record of a record on the zone apex lies outside the zone and is
 # not stored, so external-dns never updates or deletes that record again.
 txtPrefix: "%{record_type}._extdns."
+
+# Name of the ownership record of a wildcard record: a._extdns.wildcard.example.com
+# for *.example.com (A). Without it external-dns puts the "*" into that name,
+# which RcodeZero rejects together with all other changes to the zone.
+extraArgs:
+  txt-wildcard-replacement: wildcard
+
+# external-dns only manages A, AAAA and CNAME records unless more types are
+# listed here. Services and ingresses only result in these three; other types
+# come from sources such as `crd` (DNSEndpoint), which `sources` has to list.
+# managedRecordTypes: [A, AAAA, CNAME, TXT, MX, SRV, NS]
