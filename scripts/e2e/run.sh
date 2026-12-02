@@ -112,7 +112,7 @@ managedRecordTypes: [A, AAAA, CNAME, TXT, MX, SRV, NS]
 sources: [service, crd]
 # Without it external-dns puts a "*" into the ownership record of a wildcard.
 extraArgs:
-  txt-wildcard-replacement: wildcard
+  txt-wildcard-replacement: _wildcard
 YAML
 }
 

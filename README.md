@@ -47,13 +47,26 @@ The webhook runs as a sidecar of external-dns, installed with the
      --values deploy/helm/values.yaml
    ```
 
+4. The values start the webhook with `DRY_RUN=true`: it logs the changes
+   external-dns wants to make and applies none of them. Check that they are
+   the ones you expect, records to delete in particular:
+
+   ```shell
+   kubectl -n external-dns logs deploy/external-dns -c webhook | grep "applying change"
+   ```
+
+5. Remove `DRY_RUN` from the values and install the chart again. Only now are
+   records changed.
+
 Everything in the values file apart from the `provider` block is plain
 external-dns configuration. These settings matter for RcodeZero:
 
 | Setting | Why |
 | --- | --- |
 | `txtPrefix` | Keep a prefix. Without one, records on the zone apex are created but never updated or deleted again. |
-| `txt-wildcard-replacement` | Keep it. Without it, one wildcard record makes RcodeZero reject all changes to the zone. |
+| `DRY_RUN` | Set in the example, so that nothing is changed before you have seen what would be. Remove it after the check. |
+| `DOMAIN_FILTER` | Set it to your zones. Without it, the webhook manages every zone of the account. |
+| `txt-wildcard-replacement` | Keep it. Without it, one wildcard record makes RcodeZero reject all changes to the zone. A record named like the replacement would be taken over, so do not use a name records have. |
 | `txtOwnerId` | Give every external-dns that writes to the same RcodeZero account an ID of its own, or they delete each other's records. |
 | `policy` | `sync` lets external-dns delete records, `upsert-only` does not. |
 | `managedRecordTypes` | external-dns only manages `A`, `AAAA` and `CNAME` unless more types are listed. |

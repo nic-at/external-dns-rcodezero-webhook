@@ -20,10 +20,16 @@ provider:
           secretKeyRef:
             name: rcodezero
             key: api-token
-      # Limit the webhook to these zones (comma separated). external-dns takes
-      # the filter over from the webhook, `domainFilters` of the chart is not needed.
-      # - name: DOMAIN_FILTER
-      #   value: example.com
+      # The zones the webhook may change (comma separated). Without it, it
+      # manages every zone of the RcodeZero account. external-dns takes the
+      # filter over from the webhook, `domainFilters` of the chart is not needed.
+      - name: DOMAIN_FILTER
+        value: example.com
+      # Start with a dry run: the webhook logs the changes external-dns wants
+      # to make ("applying change ... dryRun=true") and applies none of them.
+      # Check them in the log of the webhook container, then remove this.
+      - name: DRY_RUN
+        value: "true"
     resources:
       requests:
         cpu: 10m
@@ -50,11 +56,14 @@ txtOwnerId: default
 # not stored, so external-dns never updates or deletes that record again.
 txtPrefix: "%{record_type}._extdns."
 
-# Name of the ownership record of a wildcard record: a._extdns.wildcard.example.com
+# Name of the ownership record of a wildcard record: a._extdns._wildcard.example.com
 # for *.example.com (A). Without it external-dns puts the "*" into that name,
-# which RcodeZero rejects together with all other changes to the zone.
+# which RcodeZero rejects together with all other changes to the zone. A record
+# that is really named like the replacement shares this ownership record and
+# is taken over, so it has to be a name nobody uses for a record. Changing it
+# later orphans the wildcard records created under the old one.
 extraArgs:
-  txt-wildcard-replacement: wildcard
+  txt-wildcard-replacement: _wildcard
 
 # external-dns only manages A, AAAA and CNAME records unless more types are
 # listed here. Services and ingresses only result in these three; other types
