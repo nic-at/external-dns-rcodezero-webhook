@@ -161,6 +161,14 @@ func NewClient(baseURL, token string, opts ...Option) (*Client, error) {
 	for _, o := range opts {
 		o(c)
 	}
+	// Redirects are not followed: net/http repeats a redirected PATCH as a
+	// GET without body, which the API answers with 200, so that a change
+	// that was never made would count as applied. A redirect is an error
+	// like any other answer that is not 2xx. The copy keeps a client passed
+	// in with WithHTTPClient as it is.
+	h := *c.http
+	h.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	c.http = &h
 	return c, nil
 }
 
@@ -247,6 +255,9 @@ func (c *Client) do(ctx context.Context, method, path string, query url.Values, 
 	}
 
 	if resp.StatusCode < 200 || resp.StatusCode > 299 {
+		if location := resp.Header.Get("Location"); resp.StatusCode >= 300 && resp.StatusCode < 400 && location != "" {
+			return &APIError{StatusCode: resp.StatusCode, Method: method, Path: path, Message: "redirected to " + location + ", which is not followed: check the base URL"}
+		}
 		raw, _ := io.ReadAll(io.LimitReader(resp.Body, maxErrorBody))
 		return &APIError{StatusCode: resp.StatusCode, Method: method, Path: path, Message: errorMessage(raw)}
 	}
