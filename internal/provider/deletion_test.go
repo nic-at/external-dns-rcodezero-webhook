@@ -504,3 +504,41 @@ func TestDisabledRecordsOfExternalDNSConverge(t *testing.T) {
 		t.Errorf("sync after the fix is not a no-op:%s", describe(again))
 	}
 }
+
+// TestAliasOfOthersIsLeftAlone checks that an ALIAS made by hand, on and
+// below the zone apex, is neither overwritten nor joined by records of
+// external-dns, and does not keep the other changes to the zone from being
+// applied.
+func TestAliasOfOthersIsLeftAlone(t *testing.T) {
+	e := setup(t)
+	p := e.provider(provider.Config{})
+	r := e.txtRegistry(p)
+
+	e.put(e.zone,
+		rrset("@", "ALIAS", "by-hand.example.org."),
+		rrset("al", "ALIAS", "by-hand.example.org."),
+		rrset("al2", "ALIAS", "by-hand.example.org."),
+	)
+	foreign := e.state(e.zone)
+
+	desired := []*endpoint.Endpoint{
+		endpoint.NewEndpointWithTTL(e.zone, "CNAME", 300, "ours.example.org"),
+		endpoint.NewEndpointWithTTL(e.zone, "A", 300, "192.0.2.1"),
+		endpoint.NewEndpointWithTTL(e.name("al"), "A", 300, "192.0.2.2"),
+		endpoint.NewEndpointWithTTL(e.name("al2"), "CNAME", 300, "ours.example.org"),
+		endpoint.NewEndpointWithTTL(e.name("www"), "A", 300, "192.0.2.3"),
+	}
+	for i := range 2 {
+		e.registrySync(r, desired)
+		now := e.state(e.zone)
+		expectUnchanged(t, fmt.Sprintf("sync %d", i+1), foreign, now)
+		for _, key := range []string{"@/A", "al/A", "al2/CNAME"} {
+			if _, ok := now[key]; ok {
+				t.Errorf("sync %d: %s was added next to an ALIAS of others", i+1, key)
+			}
+		}
+		if now["www/A"] != "300 192.0.2.3" {
+			t.Errorf("sync %d: www/A is %q, want it created", i+1, now["www/A"])
+		}
+	}
+}

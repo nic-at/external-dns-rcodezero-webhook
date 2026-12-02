@@ -112,6 +112,8 @@ chart does not have to repeat it.
 - `TXT` values may be given with or without quotes. Long values are split,
   non-ASCII bytes are escaped.
 - Host names in record data are stored fully qualified and in lower case.
+- An `ALIAS` below the zone apex, which external-dns never creates, is shown
+  to it as a `CNAME` of someone else, so that it leaves the name alone.
 - Disabled records in record sets external-dns owns are enabled again if they
   are wanted and removed if not. Those of others are left alone.
 

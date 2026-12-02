@@ -145,7 +145,7 @@ func TestLifecycle(t *testing.T) {
 		ep("*.wild", "A", 300, "192.0.2.5"),
 		ep("cname", "CNAME", 300, "Target.Example.com"),
 		ep("cname-dot", "CNAME", 300, "target.example.com."),
-		// ALIAS is only allowed on the zone apex: the annotation has no effect.
+		// The webhook only writes an ALIAS on the zone apex: the annotation has no effect.
 		ep("alias", "CNAME", 300, "target.example.com").WithProviderSpecific("alias", "true"),
 		ep("txt", "TXT", 300, "v=spf1 include:example.com -all", `"quoted by the user"`),
 		ep("txt-special", "TXT", 300, `semi;colon "quotes" back\slash ümlaut`),

@@ -116,12 +116,13 @@ func (p *Provider) toEndpoint(zone string, rrset rcodezero.RRSet) *endpoint.Endp
 	if recordType == endpoint.RecordTypeNS && name == zone {
 		return nil
 	}
-	// RcodeZero only allows ALIAS on the zone apex, where it stands in for a
-	// CNAME, which is not allowed there.
+	// An ALIAS stands in for a CNAME. external-dns gets one on the zone
+	// apex, where a CNAME is not allowed, by asking for a CNAME there. Below
+	// the apex it never creates one, but others can. Those are reported as
+	// CNAME as well: external-dns does not know the type ALIAS, and a record
+	// set it does not see is a free name to it, next to which it would put
+	// its own records.
 	if recordType == recordTypeALIAS {
-		if name != zone {
-			return nil
-		}
 		recordType = endpoint.RecordTypeCNAME
 	}
 	// Disabled records are reported as well: a record set that is hidden
