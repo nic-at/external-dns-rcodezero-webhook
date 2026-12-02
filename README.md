@@ -115,6 +115,18 @@ chart does not have to repeat it.
 - Disabled records in record sets external-dns owns are enabled again if they
   are wanted and removed if not. Those of others are left alone.
 
+> [!WARNING]
+> Do not let the webhook manage a zone together with a zone below it, like
+> `example.com` and `sub.example.com` in the same account. Changes to a name
+> go to the lowest zone that contains it. If the upper zone still has records
+> for names at or below the lower zone, with ownership records of
+> external-dns, external-dns takes the records of the same name and type in
+> the lower zone for its own and overwrites or deletes them, also those made
+> by hand. Before adding a zone below a managed one, remove these records from
+> the upper zone, or keep the lower zone out with `EXCLUDE_DOMAINS`. Limiting
+> `DOMAIN_FILTER` to the lower zone does not help: the upper zone is still
+> read for names below it.
+
 ## Metrics
 
 `/metrics` on the health port exposes the Go runtime metrics and
