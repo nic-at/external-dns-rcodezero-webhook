@@ -289,14 +289,32 @@ func (p *Provider) applyZone(ctx context.Context, zone string, zc *zoneChanges) 
 
 	// Deletions go first: the API checks the changes in order, and a CNAME
 	// can only be added once the other records of its name are gone.
+	//
+	// The client sends more than rcodezero.MaxRRSetsPerPatch changes as
+	// several requests, of which a later one can fail. The order makes sure
+	// that this never leaves an ownership record (TXT) of external-dns
+	// without its record: whoever creates that record by hand later would
+	// lose it to external-dns. So ownership records are deleted before and
+	// created before the records they stand for. What can be left over is a
+	// record without ownership record, which external-dns does not touch.
+	isTXT := func(key rrsetKey) bool { return key.recordType == endpoint.RecordTypeTXT }
 	var batch []rcodezero.RRSetChange
-	for _, key := range sortedKeys(zc.deletes) {
-		if _, ok := existing[key]; ok {
-			batch = append(batch, rcodezero.RRSetChange{Name: key.name, Type: key.recordType, ChangeType: rcodezero.ChangeTypeDelete})
+	deletes, updates := sortedKeys(zc.deletes), sortedKeys(zc.updates)
+	for _, txt := range []bool{true, false} {
+		for _, key := range deletes {
+			if _, ok := existing[key]; ok && isTXT(key) == txt {
+				batch = append(batch, rcodezero.RRSetChange{Name: key.name, Type: key.recordType, ChangeType: rcodezero.ChangeTypeDelete})
+			}
 		}
 	}
-	for _, key := range sortedKeys(zc.updates) {
-		batch = append(batch, *zc.updates[key])
+	for _, changeType := range []string{rcodezero.ChangeTypeAdd, rcodezero.ChangeTypeUpdate} {
+		for _, txt := range []bool{true, false} {
+			for _, key := range updates {
+				if c := zc.updates[key]; c.ChangeType == changeType && isTXT(key) == txt {
+					batch = append(batch, *c)
+				}
+			}
+		}
 	}
 	if len(batch) == 0 {
 		return nil
